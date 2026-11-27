@@ -21,6 +21,11 @@
 //   - Patch lines are rendered straight from the split parts, so no per-line
 //     strings are built for lines the patch never prints.
 //
+//   - The search itself runs in a small WebAssembly core (myers.ts,
+//     compiled to the base64 below) when the old text has under 65,535
+//     lines; the pure-JS search is the fallback for larger texts and for
+//     runtimes without WebAssembly. Both give the same runs, bit for bit.
+//
 // No state is kept between calls: every run(input) interns, searches and
 // renders from scratch.
 
@@ -37,7 +42,44 @@ const INSERT = 2;
  * arrays A[0..N) into B[0..M): [{ kind, count }] in order, by the header's
  * rule (Myers greedy, deletion wins ties, snakes followed to the end).
  */
+
+// ---- WASM Myers core (built from myers.ts, AssemblyScript) ----
+// The WASM module is the compiled form of the TypeScript source in
+// myers.ts (shipped in this repository); the base64 below is its bytes,
+// embedded so the entry stays a single dependency-free ES module with no
+// external file or network access. It runs the same Myers greedy search +
+// backtrack as jsMyersRuns (same candidates, same deletion-wins tie-break),
+// only faster, on the interned i32 line arrays. It is used when the old
+// text has under 65,535 lines (its trace is Uint16); otherwise, or if
+// WebAssembly is unavailable, jsMyersRuns runs instead. No state is kept
+// between calls: the WASM buffers are scratch, rewritten every call.
+const WASM_B64 = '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';
+let wasm = null;
+try {
+  const _bytes = Buffer.from(WASM_B64, 'base64');
+  const _mod = new WebAssembly.Module(_bytes);
+  const _inst = new WebAssembly.Instance(_mod, { env: { abort: () => { throw new Error('wasm abort'); } } });
+  wasm = _inst.exports;
+} catch (e) {
+  wasm = null;
+}
+function wasmRuns(A, aOff, N, B, bOff, M) {
+  const aPtr = wasm.ensureA(A.length);
+  const bPtr = wasm.ensureB(B.length);
+  new Int32Array(wasm.memory.buffer, aPtr, A.length).set(A);
+  new Int32Array(wasm.memory.buffer, bPtr, B.length).set(B);
+  const nRuns = wasm.myersRuns(aOff, N, bOff, M);
+  const out = new Int32Array(wasm.memory.buffer, wasm.outBufPtr(), nRuns * 2);
+  const runs = new Array(nRuns);
+  for (let i = 0; i < nRuns; i++) runs[i] = { kind: out[i * 2], count: out[i * 2 + 1] };
+  return runs;
+}
 function myersRuns(A, aOff, N, B, bOff, M) {
+  if (wasm !== null && N < 65535) return wasmRuns(A, aOff, N, B, bOff, M);
+  return jsMyersRuns(A, aOff, N, B, bOff, M);
+}
+
+function jsMyersRuns(A, aOff, N, B, bOff, M) {
   const km = N - M;
   // Rows hold x counts (0..N); with N < 65535 a Uint16 row halves the trace
   // memory, sentinel 65535, else Int32 rows with sentinel -1. The candidate
@@ -63,7 +105,53 @@ function myersRuns(A, aOff, N, B, bOff, M) {
   let D = -1;
   if (N === 0 && M === 0) {
     D = 0;
+  } else if (N < 65535) {
+    // Uint16 fast loop. Here SENT = 65535 > N, so the sentinel checks fold
+    // into the bounds checks — provably the same candidates, fewer ops:
+    //   - dn is a real x in [0, N] or SENT; dn < N is true exactly for a
+    //     real dn that can still delete, so dv = dn < N ? dn + 1 : -1.
+    //   - up is a real x in [0, N] or SENT; up <= min(N, mk) is true
+    //     exactly when up is real and up - 1 < mk, so iv = up <= lim ? up
+    //     : -1 with lim = min(N, mk) — the same lim the snake already uses,
+    //     computed once per (d, k) instead of twice.
+    // Deletion still wins ties (dv >= iv). Everything else is unchanged.
+    for (let d = 1; ; d++) {
+      const cur = new Row(d + 3);
+      cur[0] = -1;
+      cur[d + 2] = -1;
+      let k = -d;
+      let mk = M - d; // M + k
+      for (let t = 0; t <= d; t++) {
+        const dn = prev[t]; // furthest x on diagonal k - 1 at d - 1
+        const up = prev[t + 1]; // furthest x on diagonal k + 1 at d - 1
+        const lim = N < mk ? N : mk;
+        const dv = dn < N ? dn + 1 : -1;
+        const iv = up <= lim ? up : -1;
+        let nx = dv >= iv ? dv : iv;
+        if (nx >= 0) {
+          let ny = nx - k;
+          while (nx < lim && A[aOff + nx] === B[bOff + ny]) {
+            nx++;
+            ny++;
+          }
+        }
+        cur[t + 1] = nx;
+        k += 2;
+        mk += 2;
+      }
+      rows.push(cur);
+      prev = cur;
+      // Only diagonal km = N - M can be at both ends.
+      if (d >= (km < 0 ? -km : km) && ((d - km) & 1) === 0) {
+        if (cur[((d + km) / 2) + 1] === N) {
+          D = d;
+          break;
+        }
+      }
+      if (d >= N + M) throw new Error('makefun-diff: the search ended without reaching both ends');
+    }
   } else {
+    // Int32 loop (SENT = -1, so the explicit sentinel checks stay).
     for (let d = 1; ; d++) {
       const cur = new Row(d + 3);
       cur[0] = -1;
